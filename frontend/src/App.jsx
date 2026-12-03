@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import FileUpload from './components/FileUpload';
 import FileList from './components/FileList';
 import PageSelector from './components/PageSelector';
+import TextEditor from './components/TextEditor';
 import './App.css';
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:5000').replace(/\/$/, '');
@@ -9,6 +10,7 @@ const API_URLS = {
   combine: `${API_BASE_URL}/api/combine`,
   compress: `${API_BASE_URL}/api/compress`,
   extract: `${API_BASE_URL}/api/extract`,
+  edit: `${API_BASE_URL}/api/edit/apply`,
 };
 
 const SUPPORTED_MIME_TYPES = [
@@ -50,6 +52,47 @@ const formatFileSize = (bytes) => {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 };
 
+const DOWNLOAD_NAMES = {
+  combine: () => 'combined.pdf',
+  compress: (stem) => `${stem}-compressed.pdf`,
+  extract: (stem) => `${stem}-selected-pages.pdf`,
+  edit: (stem) => `${stem}-edited.pdf`,
+};
+
+/** Count how many rewritten lines kept the PDF's own font versus a substitute. */
+const summarizeFontSources = (header) => {
+  if (!header) return null;
+  try {
+    const report = JSON.parse(header);
+    const own = report.filter((item) => item.fontSource === 'original-resource').length;
+    const reused = report.filter(
+      (item) => item.fontSource === 'original-resource' || item.fontSource === 'embedded',
+    ).length;
+    return { own, reused, substituted: report.length - reused, total: report.length };
+  } catch {
+    return null;
+  }
+};
+
+/** Pull the fidelity warnings out of the server's edit report, one per line. */
+const parseEditWarnings = (header) => {
+  if (!header) return [];
+  try {
+    const seen = new Set();
+    return JSON.parse(header)
+      .flatMap((item) =>
+        (item.warnings ?? []).map((warning) => ({
+          key: `${item.id}:${warning}`,
+          line: item.originalText ?? '',
+          warning,
+        })),
+      )
+      .filter(({ key }) => !seen.has(key) && seen.add(key));
+  } catch {
+    return [];
+  }
+};
+
 const MODE_CONTENT = {
   combine: {
     title: 'Combine files',
@@ -72,12 +115,20 @@ const MODE_CONTENT = {
     action: 'Save Selected Pages',
     loading: 'Saving pages...',
   },
+  edit: {
+    title: 'Edit text',
+    description: "Click any line on the page and retype it. Replacements reuse the PDF's own embedded font, size, colour and baseline, so the page keeps its original look.",
+    uploadLabel: 'Choose one PDF to edit',
+    action: 'Save Edited PDF',
+    loading: 'Saving changes...',
+  },
 };
 
 function App() {
   const [mode, setMode] = useState('combine');
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [selectedPages, setSelectedPages] = useState([]);
+  const [textEdits, setTextEdits] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [download, setDownload] = useState(null);
 
@@ -87,11 +138,18 @@ function App() {
 
   const clearDownload = () => setDownload(null);
 
+  // Stable identity so the editor does not re-analyze the PDF on every render.
+  const handleTextEditsChange = useCallback((nextEdits) => {
+    setTextEdits(nextEdits);
+    setDownload(null);
+  }, []);
+
   const handleModeChange = (nextMode) => {
     if (nextMode === mode) return;
     clearDownload();
     setSelectedFiles([]);
     setSelectedPages([]);
+    setTextEdits([]);
     setMode(nextMode);
   };
 
@@ -111,6 +169,7 @@ function App() {
       if (pdfFiles.length) {
         setSelectedFiles([pdfFiles[0]]);
         setSelectedPages([]);
+        setTextEdits([]);
       }
       return;
     }
@@ -130,6 +189,7 @@ function App() {
     clearDownload();
     setSelectedFiles((previousFiles) => previousFiles.filter((_, index) => index !== fileIndex));
     if (mode === 'extract') setSelectedPages([]);
+    if (mode === 'edit') setTextEdits([]);
   };
 
   const handleProcess = async () => {
@@ -142,6 +202,7 @@ function App() {
     } else {
       formData.append('file', selectedFiles[0]);
       if (mode === 'extract') formData.append('pages', selectedPages.join(','));
+      if (mode === 'edit') formData.append('edits', JSON.stringify(textEdits));
     }
 
     try {
@@ -160,23 +221,25 @@ function App() {
       const originalSizeHeader = response.headers.get('X-Original-Size');
       const compressedSizeHeader = response.headers.get('X-Compressed-Size');
       const savingsHeader = response.headers.get('X-Savings-Percent');
+      const editsAppliedHeader = response.headers.get('X-Edits-Applied');
+      const editReportHeader = response.headers.get('X-Edit-Report');
       const sourceName = selectedFiles[0]?.name.replace(/\.pdf$/i, '') || 'document';
 
       setDownload({
         url,
-        filename: mode === 'compress'
-          ? `${sourceName}-compressed.pdf`
-          : mode === 'extract'
-            ? `${sourceName}-selected-pages.pdf`
-            : 'combined.pdf',
+        filename: DOWNLOAD_NAMES[mode](sourceName),
         originalSize: originalSizeHeader ? Number(originalSizeHeader) : null,
         compressedSize: compressedSizeHeader ? Number(compressedSizeHeader) : null,
         savingsPercent: savingsHeader ? Number(savingsHeader) : null,
         selectedPageCount: mode === 'extract' ? selectedPages.length : null,
+        editsApplied: editsAppliedHeader ? Number(editsAppliedHeader) : null,
+        editWarnings: parseEditWarnings(editReportHeader),
+        fontSources: summarizeFontSources(editReportHeader),
         mode,
       });
       setSelectedFiles([]);
       setSelectedPages([]);
+      setTextEdits([]);
     } catch (error) {
       console.error(`Error processing PDF in ${mode} mode:`, error);
       alert(error.message);
@@ -190,13 +253,14 @@ function App() {
   const actionDisabled =
     selectedFiles.length === 0 ||
     isLoading ||
-    (mode === 'extract' && selectedPages.length === 0);
+    (mode === 'extract' && selectedPages.length === 0) ||
+    (mode === 'edit' && textEdits.length === 0);
 
   return (
-    <div className="app-container">
+    <div className={`app-container${mode === 'edit' ? ' wide' : ''}`}>
       <header className="app-header">
         <h1>PDF Toolkit 📄</h1>
-        <p>Combine, compress, or save selected pages.</p>
+        <p>Combine, compress, extract pages, or edit the text inside a PDF.</p>
       </header>
 
       <div className="mode-switcher" aria-label="Choose a PDF tool">
@@ -204,6 +268,7 @@ function App() {
           ['combine', 'Combine'],
           ['compress', 'Compress'],
           ['extract', 'Extract Pages'],
+          ['edit', 'Edit Text'],
         ].map(([value, label]) => (
           <button
             key={value}
@@ -244,6 +309,32 @@ function App() {
                 Saved {download.selectedPageCount} selected {download.selectedPageCount === 1 ? 'page' : 'pages'} as a new PDF.
               </p>
             )}
+            {download.mode === 'edit' && (
+              <div className="edit-result">
+                <p>
+                  Rewrote {download.editsApplied} {download.editsApplied === 1 ? 'line' : 'lines'},
+                  keeping the original sizes, colours, spacing and positions.
+                </p>
+                {download.fontSources && (
+                  <p className="font-source-summary">
+                    {download.fontSources.own === download.fontSources.total
+                      ? `Drawn with this PDF's own font, so ${download.fontSources.total === 1 ? 'the line is' : 'the lines are'} rendered exactly like the text around ${download.fontSources.total === 1 ? 'it' : 'them'}.`
+                      : download.fontSources.reused === 0
+                        ? `This PDF has no font that can draw the characters you typed, so ${download.fontSources.total === 1 ? 'the line was' : 'they were'} redrawn in the closest standard match.`
+                        : `${download.fontSources.reused} of ${download.fontSources.total} lines kept this PDF's own font; the rest fell back to a close substitute.`}
+                  </p>
+                )}
+                {download.editWarnings.length > 0 && (
+                  <ul className="edit-warnings">
+                    {download.editWarnings.map(({ key, line, warning }) => (
+                      <li key={key}>
+                        {line && <strong>&ldquo;{line}&rdquo;</strong>} {warning}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
             <div className="download-actions">
               <a href={download.url} download={download.filename} className="download-button">
                 Download
@@ -281,6 +372,15 @@ function App() {
                 file={selectedFiles[0]}
                 selectedPages={selectedPages}
                 onSelectionChange={setSelectedPages}
+              />
+            )}
+
+            {mode === 'edit' && selectedFiles[0] && (
+              <TextEditor
+                file={selectedFiles[0]}
+                apiBaseUrl={API_BASE_URL}
+                edits={textEdits}
+                onEditsChange={handleTextEditsChange}
               />
             )}
 
