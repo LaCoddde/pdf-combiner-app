@@ -14,6 +14,13 @@ Thumbs.db
 # Node.js dependencies
 node_modules/
 
+# Python virtual environments (recreate with: python3 -m venv backend/pdf_venv)
+pdf_venv/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
 # Log files
 *.log
 npm-debug.log*

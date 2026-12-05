@@ -21,6 +21,7 @@ body {
 .app-container {
   width: 100%;
   max-width: 640px;
+  transition: max-width 0.25s ease-in-out;
   padding: 2.5rem;
   border-radius: 30px;
   background: var(--background-color);
@@ -46,9 +47,13 @@ body {
   margin: 0.5rem 0 1.5rem;
 }
 
+.app-container.wide {
+  max-width: 1040px;
+}
+
 .mode-switcher {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 0.5rem;
   padding: 0.4rem;
   margin-bottom: 1.75rem;
@@ -200,6 +205,44 @@ button:disabled {
   line-height: 1.5;
 }
 
+.edit-result {
+  margin-top: 1.25rem;
+  color: var(--text-color);
+  text-align: left;
+}
+
+.edit-result > p {
+  margin: 0;
+  text-align: center;
+  line-height: 1.5;
+}
+
+.font-source-summary {
+  margin: 0.6rem 0 0;
+  text-align: center;
+  font-size: 0.85rem;
+  opacity: 0.8;
+}
+
+.edit-warnings {
+  margin: 1rem 0 0;
+  padding: 0.85rem 0.85rem 0.85rem 2rem;
+  border-radius: 14px;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: #8a5300;
+  box-shadow: inset 4px 4px 8px var(--dark-shadow),
+              inset -4px -4px 8px var(--light-shadow);
+}
+
+.edit-warnings li + li {
+  margin-top: 0.5rem;
+}
+
+.edit-warnings strong {
+  font-weight: 600;
+}
+
 /* NEW Flexbox container for buttons */
 .download-actions {
   display: flex;
@@ -236,7 +279,12 @@ button:disabled {
   }
 
   .mode-switcher {
+    grid-template-columns: repeat(2, 1fr);
     gap: 0.25rem;
+  }
+
+  .app-container.wide {
+    max-width: 640px;
   }
 
   .mode-button {

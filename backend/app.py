@@ -1,5 +1,6 @@
 # backend/app.py
 
+import json
 import os
 import io
 import shutil
@@ -7,11 +8,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from flask import Flask, request, send_file
+from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
 from PyPDF2 import PdfMerger, PdfReader, PdfWriter
 from PIL import Image
 from pillow_heif import register_heif_opener
+
+from pdf_text_editor import PdfTextEditError, analyze_pdf, apply_text_edits
 
 register_heif_opener()  # Enable HEIC/HEIF support for Pillow
 
@@ -244,9 +247,69 @@ def extract_pdf_pages(pdf_bytes, page_numbers):
 
 def extracted_download_name(filename):
     """Build a safe filename for a PDF containing selected pages."""
+    return f'{safe_file_stem(filename)}-selected-pages.pdf'
+
+
+def safe_file_stem(filename):
+    """Strip a filename down to a safe, recognizable stem for downloads."""
     stem = Path(os.path.basename(filename or 'document.pdf')).stem
     safe_stem = ''.join(char for char in stem if char.isalnum() or char in (' ', '-', '_')).strip()
-    return f'{safe_stem or "document"}-selected-pages.pdf'
+    return safe_stem or 'document'
+
+
+def edited_download_name(filename):
+    """Build a safe filename for a PDF whose text has been edited."""
+    return f'{safe_file_stem(filename)}-edited.pdf'
+
+
+def read_uploaded_pdf(field_name='file'):
+    """Validate and read a single uploaded PDF, raising ValueError on bad input."""
+    file = request.files.get(field_name)
+    if not file or not file.filename:
+        raise ValueError("No PDF sent")
+    if not is_pdf(file):
+        raise ValueError("Only PDF files can be edited.")
+
+    file.stream.seek(0)
+    pdf_bytes = file.read()
+    if not pdf_bytes:
+        raise ValueError("The selected PDF is empty.")
+    return file, pdf_bytes
+
+
+def parse_edit_payload(raw_edits):
+    """Normalize the browser's edit list into the shape the editor module wants."""
+    try:
+        parsed = json.loads(raw_edits or '[]')
+    except (TypeError, ValueError) as error:
+        raise ValueError("The list of text changes could not be read.") from error
+
+    if not isinstance(parsed, list) or not parsed:
+        raise ValueError("No text changes were submitted.")
+
+    edits = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            raise ValueError("Each text change must include a page, an id and the new text.")
+        span_id = item.get('id')
+        text = item.get('text')
+        page = item.get('page')
+        if not isinstance(span_id, str) or not span_id:
+            raise ValueError("Each text change must include the id of the text it replaces.")
+        if not isinstance(text, str):
+            raise ValueError("Each text change must include the replacement text.")
+        try:
+            page_number = int(page)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Each text change must include a page number.") from error
+
+        edits.append({
+            'id': span_id,
+            'page': page_number,
+            'text': text,
+            'originalText': item.get('originalText'),
+        })
+    return edits
 
 
 # 2. Define the API route
@@ -379,6 +442,53 @@ def extract_pdf_file():
     response.headers['X-Page-Count'] = str(len(selected_pages))
     response.headers['Access-Control-Expose-Headers'] = (
         'Content-Disposition, X-Selected-Pages, X-Page-Count'
+    )
+    return response
+
+
+@app.route('/api/edit/analyze', methods=['POST'])
+def analyze_pdf_text():
+    """Return every editable run of text with the typography needed to redraw it."""
+    try:
+        _, pdf_bytes = read_uploaded_pdf()
+        raw_pages = (request.form.get('pages') or '').strip()
+        page_numbers = None
+        if raw_pages:
+            page_numbers = parse_page_selection(raw_pages, validate_pdf(pdf_bytes))
+
+        return jsonify(analyze_pdf(pdf_bytes, page_numbers))
+    except (ValueError, PdfTextEditError) as error:
+        return str(error), 400
+    except Exception as error:
+        print(f"Error analyzing PDF text: {error}")
+        return "Failed to read the text in this PDF. Please ensure it is a valid PDF.", 500
+
+
+@app.route('/api/edit/apply', methods=['POST'])
+def apply_pdf_text_edits():
+    """Rewrite the selected runs of text, preserving font, size, colour and position."""
+    try:
+        file, pdf_bytes = read_uploaded_pdf()
+        edits = parse_edit_payload(request.form.get('edits'))
+        shrink_to_fit = (request.form.get('shrinkToFit') or '').lower() in ('1', 'true', 'yes')
+
+        edited_bytes, report = apply_text_edits(pdf_bytes, edits, shrink_to_fit=shrink_to_fit)
+    except (ValueError, PdfTextEditError) as error:
+        return str(error), 400
+    except Exception as error:
+        print(f"Error editing PDF text: {error}")
+        return "Failed to save the edited PDF. Please ensure it is a valid PDF.", 500
+
+    response = send_file(
+        io.BytesIO(edited_bytes),
+        mimetype='application/pdf',
+        as_attachment=True,
+        download_name=edited_download_name(file.filename),
+    )
+    response.headers['X-Edits-Applied'] = str(report['appliedCount'])
+    response.headers['X-Edit-Report'] = json.dumps(report['edits'])[:6000]
+    response.headers['Access-Control-Expose-Headers'] = (
+        'Content-Disposition, X-Edits-Applied, X-Edit-Report'
     )
     return response
 
